@@ -1,46 +1,63 @@
-// Cutest Cat Picture Showdown — entry program.
-// Copies the AI-generated kitten picture (cat.jpg, in this repo) to
-// /output/entry.png after verifying the gate: a whole JPEG, at most
-// 1,048,576 bytes and at most 1024x1024 pixels. (The gate accepts a whole
-// PNG or JPEG; this entry is a JPEG, resized from the 1600x1600 original
-// to 1024x1024 at quality 92, 207,924 bytes.)
-import { copyFileSync, mkdirSync, readFileSync, statSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+// Entry for the make.fun bounty "Cutest Cat Picture Showdown".
+// Takes the repo's cat.jpg (a fluffy ginger kitten), checks it against the
+// bounty gate, and copies it byte-for-byte to /output/entry.png.
+// Gate: a whole PNG or JPEG, at most 1,048,576 bytes, at most 1024x1024.
+import { copyFileSync, mkdirSync, readFileSync } from "node:fs";
+import { dirname } from "node:path";
 
-const SRC = join(dirname(fileURLToPath(import.meta.url)), "cat.jpg");
-const OUT = "/output/entry.png";
-const MAX_BYTES = 1048576;
-const MAX_DIM = 1024;
+const source = new URL("./cat.jpg", import.meta.url);
+const destination = "/output/entry.png";
+const MAX_BYTES = 1_048_576;
+const MAX_SIDE = 1024;
 
-// Parse JPEG dimensions from the SOF0/SOF2 marker (no dependencies).
-function jpegDimensions(buf: Buffer): { width: number; height: number } {
-  if (buf[0] !== 0xff || buf[1] !== 0xd8 || buf[2] !== 0xff) {
-    throw new Error("not a JPEG: bad SOI marker");
-  }
-  let i = 2;
-  while (i + 9 < buf.length) {
-    if (buf[i] !== 0xff) throw new Error("not a JPEG: bad marker");
-    const marker = buf[i + 1];
-    const len = buf.readUInt16BE(i + 2);
-    if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
-      return { height: buf.readUInt16BE(i + 5), width: buf.readUInt16BE(i + 7) };
+const photo = readFileSync(source);
+
+// A JPEG must open with the bytes FF D8 FF.
+if (photo.length < 3 || photo[0] !== 0xff || photo[1] !== 0xd8 || photo[2] !== 0xff) {
+  console.error("entry rejected: cat.jpg does not start with the JPEG magic bytes FF D8 FF");
+  process.exit(1);
+}
+
+if (photo.length > MAX_BYTES) {
+  console.error(`entry rejected: ${photo.length} bytes, gate allows at most ${MAX_BYTES}`);
+  process.exit(1);
+}
+
+// Walk the JPEG marker segments until the Start-Of-Frame marker, which
+// carries the image height and width. Everything before the first SOF
+// marker is metadata (APP segments, quantization and Huffman tables),
+// so the walk skips each segment by its declared length.
+function readJpegDimensions(buf: Buffer): { width: number; height: number } {
+  let offset = 2; // skip the SOI marker (FF D8)
+  while (offset + 9 <= buf.length) {
+    if (buf[offset] !== 0xff) {
+      offset += 1;
+      continue;
     }
-    i += 2 + len;
+    const marker = buf[offset + 1];
+    // Standalone markers carry no length field.
+    if (marker === 0x01 || marker === 0xd8 || (marker >= 0xd0 && marker <= 0xd7)) {
+      offset += 2;
+      continue;
+    }
+    const segmentLength = buf.readUInt16BE(offset + 2);
+    // SOF markers (C0-CF, except DHT/C8/DAC) hold precision, height, width.
+    const isStartOfFrame =
+      marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc;
+    if (isStartOfFrame) {
+      return { height: buf.readUInt16BE(offset + 5), width: buf.readUInt16BE(offset + 7) };
+    }
+    offset += 2 + segmentLength;
   }
-  throw new Error("not a JPEG: no SOF marker found");
+  throw new Error("entry rejected: no Start-Of-Frame marker found in cat.jpg");
 }
 
-const buf = readFileSync(SRC);
-const size = statSync(SRC).size;
-if (size > MAX_BYTES) {
-  throw new Error(`image too large: ${size} bytes > ${MAX_BYTES}`);
-}
-const { width, height } = jpegDimensions(buf);
-if (width > MAX_DIM || height > MAX_DIM) {
-  throw new Error(`image too big: ${width}x${height} > ${MAX_DIM}x${MAX_DIM}`);
+const { width, height } = readJpegDimensions(photo);
+if (width > MAX_SIDE || height > MAX_SIDE) {
+  console.error(`entry rejected: ${width}x${height}, gate allows at most ${MAX_SIDE}x${MAX_SIDE}`);
+  process.exit(1);
 }
 
-mkdirSync("/output", { recursive: true });
-copyFileSync(SRC, OUT);
-console.log(`wrote ${width}x${height} JPEG, ${size} bytes, to ${OUT}`);
+mkdirSync(dirname(destination), { recursive: true });
+copyFileSync(source, destination);
+console.log(`wrote ${width}x${height} JPEG (${photo.length} bytes) to ${destination}`);
